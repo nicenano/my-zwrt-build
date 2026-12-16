@@ -1,4 +1,4 @@
-name: Build FanchmWrt for ZWRT (ZTE ZX279133)
+name: Build4 FanchmWrt for ZWRT (ZTE ZX279133)
 
 # 把 FanchmWrt 适配叠加到上游 ZWRT 后云编译，按机型分开产出光猫固件。
 # 适配内容取自 destan19/zwrt-g100s-fcm（package/fcm 套件 + 953 conntrack 内核补丁
