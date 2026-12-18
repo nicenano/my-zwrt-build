@@ -1,4 +1,4 @@
-name: 使用 ImageBuilder 打包设备固件 (ZWRT / ZTE ZX279133)
+name: second-use-ImageBuilder(ZWRT / ZTE ZX279133)
 
 # 复用「编译 ImageBuilder」工作流发布到 Release 的 ImageBuilder，快速为选定设备打包固件，
 # 并把固件发布到 Release。
