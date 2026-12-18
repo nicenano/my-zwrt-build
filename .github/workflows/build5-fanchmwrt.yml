@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       devices:
-        description: "要编译的机型（逗号分隔）：star_sg350h,zte_f7005mv3,zte_f7015tv3"
+        description: "要编译的机型（逗号分隔）：star_sg350h,zte_f7005mv3,zte_f7015tv3,zte_f7015mv3"
         required: true
-        default: "star_sg350h,zte_f7005mv3,zte_f7015tv3"
+        default: "star_sg350h,zte_f7005mv3,zte_f7015tv3,zte_f7015mv3"
       source_mode:
         description: "源码方式：overlay = 上游 ZWRT 叠加 FanchmWrt 补丁；ready = 直接使用已适配源码树"
         type: choice
