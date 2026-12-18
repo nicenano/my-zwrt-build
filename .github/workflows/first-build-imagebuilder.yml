@@ -1,4 +1,4 @@
-name: 编译 ImageBuilder (ZWRT / ZTE ZX279133)
+name: first-Build-ImageBuilder (ZWRT / ZTE ZX279133)
 
 # 从上游 fxfall/ZWRT@next 编译 OpenWrt ImageBuilder，并把产物发布到 Release。
 # - 打开 CONFIG_IB=y 后，target 的 install 阶段会产出 ImageBuilder 压缩包；
