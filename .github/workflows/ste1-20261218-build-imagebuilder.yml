@@ -1,0 +1,375 @@
+name: ste1-20261218-build-imagebuilder(ZWRT / ZTE ZX279133)
+
+# 从上游 fxfall/ZWRT@next 编译 OpenWrt ImageBuilder，并把产物发布到 Release。
+# - 打开 CONFIG_IB=y 后，target 的 install 阶段会产出 ImageBuilder 压缩包；
+# - 打开 CONFIG_IB_STANDALONE=y 让 ImageBuilder 只认自带 packages/（不写远端软件源），
+#   产物因此可以离线打包固件；注意：上游「把安装包拷进 packages/」这一步依赖 bin/packages
+#   在打包瞬间已经就绪，而 ImageBuilder 往往先于全部安装包生成，产物里的 packages/ 因此可能为空；
+#   所以本工作流在编译完成后统一把本次编译出的全部安装包补进 ImageBuilder 并重新打包。
+# - 机型包覆盖（新增）：ImageBuilder 只能给「自带 packages/ 里有的包」打包。某机型的 profile 会强制
+#   并入若干自带包（例如 zte_g7615 需要 kmod-mt7915e / kmod-mt7916-firmware / wpad-openssl /
+#   zte-wlan-caldata / zte-meshd / luci-app-zte-mesh；zte_zxslc-sr1010 需要 zte-fwslot /
+#   kmod-zte-rtl8372n / zte-sr1010-shared-overlay 等）。若这些包在源码侧没被编译出来，
+#   用该 ImageBuilder 打包那台设备时必然报 xxx (no such package)。
+#   本工作流默认扫描上游 target/linux/zte 下全部机型 profile（含 image/ 与 image/boards 下的机型定义），
+#   把其中声明的包逐条 CONFIG_PACKAGE_xxx=y 补进配置，使编译出的 ImageBuilder 覆盖全部机型。
+#   依赖无法满足的包会被 make defconfig 丢弃，并在「机型包覆盖核对」里逐条列出。
+# - 产物文件名带「内核版本 + 编译日期时间」。
+# 放置位置：仓库 .github/workflows/ 目录下。
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "配置文件路径（需包含 CONFIG_TARGET_zte 与 zte/zx279133）"
+        required: true
+        default: "configs/my.config"
+      add_device_packages:
+        description: "自动把上游全部机型 profile 需要的包补进配置（让 ImageBuilder 覆盖全部机型）"
+        type: boolean
+        default: true
+      extra_config:
+        description: "额外追加的配置内容（每行一条，如 CONFIG_PACKAGE_xxx=y；可留空）"
+        required: false
+        default: ""
+      enable_ccache:
+        description: "启用 ccache + dl 缓存加速（首次建缓存，后续编译大幅提速）"
+        type: boolean
+        default: true
+      release_tag:
+        description: "发布用的 Release 标签（留空自动生成 ib-<日期>-<短SHA>）"
+        required: false
+        default: ""
+  # 如需每周自动同步上游并发布，取消下面两行注释：
+  # schedule:
+  #   - cron: "0 20 * * 0"
+
+permissions:
+  contents: write
+
+env:
+  # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
+  CCACHE_COMPILERCHECK: content
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros
+  # 限制 ccache 容量上限，避免超出 GitHub 仓库免费 10 GB 缓存总额
+  CCACHE_MAXSIZE: 4G
+
+jobs:
+  build-imagebuilder:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 540
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          # 运行器镜像里预置的 Microsoft 源偶发返回 403，会导致 apt 整体失败，先剔除再更新
+          sudo bash -c "grep -rlsF 'packages.microsoft.com' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null | xargs -r rm -f" || true
+          sudo apt-get update -y || {
+            echo "[WARN] apt-get update 首次失败，清理索引后重试一次"
+            sudo rm -rf /var/lib/apt/lists/*
+            sudo apt-get update -y
+          }
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=ib-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+
+      # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
+      - name: Restore ccache & dl cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-ib-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ib-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-ib-ccache-
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 应用 .config（追加 ImageBuilder 开关 + 各机型 profile 的包）
+        id: cfg
+        env:
+          CONFIG_FILE: ${{ inputs.config_file }}
+          EXTRA_CONFIG: ${{ inputs.extra_config }}
+          ADD_DEVICE_PACKAGES: ${{ inputs.add_device_packages }}
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        run: |
+          set -e
+          cp "${CONFIG_FILE}" zwrt/.config
+
+          # 打开 ImageBuilder 构建开关：target 的 install 阶段会据此产出 ImageBuilder 压缩包
+          sed -i '/^CONFIG_IB=/d;/^# CONFIG_IB is not set/d' zwrt/.config
+          echo 'CONFIG_IB=y' >> zwrt/.config
+          # 让 ImageBuilder 只认自带 packages/（不写远端软件源），打包固件时离线取包。
+          # 编译完成后本工作流会把全部安装包补进 ImageBuilder（见最后一步）。
+          sed -i '/^CONFIG_IB_STANDALONE=/d;/^# CONFIG_IB_STANDALONE is not set/d' zwrt/.config
+          echo 'CONFIG_IB_STANDALONE=y' >> zwrt/.config
+
+          # ccache 由本开关全权控制；CONFIG_CCACHE 依赖 CONFIG_DEVEL，开启时两者成对写入
+          sed -i '/^CONFIG_CCACHE=/d' zwrt/.config
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            grep -q '^CONFIG_DEVEL=y' zwrt/.config || echo 'CONFIG_DEVEL=y' >> zwrt/.config
+            echo 'CONFIG_CCACHE=y' >> zwrt/.config
+          fi
+
+          REQ="$GITHUB_WORKSPACE/ib-required-packages.txt"
+          : > "$REQ"
+
+          # ---- 汇总上游全部机型 profile 需要的包，逐条补进 .config ----
+          # 只按选择的那一台设备编译时，其余机型 profile 声明的包不会被编译，
+          # ImageBuilder 里就没有它们，用该产物打包那些机型必然报 xxx (no such package)。
+          if [ "${ADD_DEVICE_PACKAGES}" = "true" ]; then
+            PROF_DIR="zwrt/target/linux/zte"
+            if [ -d "$PROF_DIR" ]; then
+              found=$(find "$PROF_DIR" -type f -name '*.mk' -print0 2>/dev/null | xargs -0 -r awk '
+                /^[[:space:]]*[A-Za-z0-9_]*PACKAGES[[:space:]]*[:+]*=/ { inblk=1 }
+                inblk {
+                  line=$0
+                  sub(/#.*/, "", line)
+                  gsub(/\$\([^)]*\)/, " ", line)
+                  gsub(/\\/, " ", line)
+                  n=split(line, a, /[[:space:]]+/)
+                  for (i=1; i<=n; i++) {
+                    t=a[i]
+                    if (t ~ /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/ && t !~ /PACKAGES$/) print t
+                  }
+                  if ($0 !~ /\\$/) inblk=0
+                }' | sort -u || true)
+              sel=$(sed -nE 's/^CONFIG_PACKAGE_([A-Za-z0-9_.+-]+)=y$/\1/p' zwrt/.config | tr '\n' ' ')
+              added=0
+              for p in $found; do
+                case " $sel " in *" $p "*) continue ;; esac
+                sed -i "/^# CONFIG_PACKAGE_${p} is not set\$/d" zwrt/.config || true
+                echo "CONFIG_PACKAGE_${p}=y" >> zwrt/.config
+                echo "$p" >> "$REQ"
+                added=$((added + 1))
+              done
+              echo "已按机型 profile 补入 ${added} 条包选择（扫描到包名 $(printf '%s\n' $found | grep -c .) 个）"
+            else
+              echo "[WARN] 未找到上游机型 profile 目录 $PROF_DIR，跳过机型包自动补齐"
+            fi
+          else
+            echo "add_device_packages=false：不自动补齐机型包，ImageBuilder 只覆盖本次配置选中的设备"
+          fi
+
+          # 手工追加配置：留给 add_device_packages 覆盖不到的场景（如第三方插件、kernel 选项）
+          if [ -n "${EXTRA_CONFIG}" ]; then
+            printf '%s\n' "${EXTRA_CONFIG}" >> zwrt/.config
+            printf '%s\n' "${EXTRA_CONFIG}" | sed -nE 's/^CONFIG_PACKAGE_([A-Za-z0-9_.+-]+)=y$/\1/p' >> "$REQ"
+            echo "已追加 extra_config 内容"
+          fi
+
+          cd zwrt
+          make defconfig
+
+          echo "===== ImageBuilder 开关核对（defconfig 之后）====="
+          grep -E '^CONFIG_IB=|^CONFIG_IB_STANDALONE=' .config || true
+          if ! grep -q '^CONFIG_IB=y' .config; then
+            echo "[FAIL] CONFIG_IB 未生效，请检查 .config 是否包含 zte/zx279133 目标"
+            exit 1
+          fi
+
+          # ---- 机型包覆盖核对：列出被 defconfig 丢弃的包 ----
+          drop=""
+          keep=0
+          if [ -s "$REQ" ]; then
+            sel2=$(sed -nE 's/^CONFIG_PACKAGE_([A-Za-z0-9_.+-]+)=y$/\1/p' .config | tr '\n' ' ')
+            for p in $(sort -u "$REQ"); do
+              case " $sel2 " in *" $p "*) keep=$((keep + 1)) ;; *) drop="$drop $p" ;; esac
+            done
+            echo "===== 机型包覆盖核对（defconfig 之后）====="
+            echo "机型 profile 需要的包：$(sort -u "$REQ" | grep -c .) 个，其中已生效 ${keep} 个"
+            if [ -n "$drop" ]; then
+              echo "以下包在当前配置下没有被启用（当前目标/机型不满足它的依赖，或该包名不存在）："
+              for p in $drop; do echo "  - $p"; done
+              echo "说明：这些包不会进入 ImageBuilder，用本产物打包对应机型时会报 xxx (no such package)。"
+              echo "      WiFi 相关包（kmod-mt7915e / kmod-mt7916-firmware / wpad-openssl 等）依赖内核的"
+              echo "      PCIe / 11ax 支持，需要在配置里选中支持 WiFi 的机型（如 zte_g7615 / zte_f7615mv3），"
+              echo "      或改用 multi-profile 同时选中这些机型后重新编译，它们才会被启用。"
+            else
+              echo "[OK] 机型 profile 需要的包全部已生效，ImageBuilder 可覆盖全部机型"
+            fi
+          fi
+          drop=$(printf '%s' "$drop" | xargs -r || true)
+          echo "dropped=${drop}" >> "$GITHUB_OUTPUT"
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          # 个别源码包镜像偶发失败不应直接中断，编译阶段还会重试并给出明确报错
+          make download -j"$(nproc)" || echo "[WARN] 部分源码包本次未下载成功，编译阶段将重试"
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build (固件 + ImageBuilder)
+        working-directory: zwrt
+        env:
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        run: |
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          fi
+          # 默认目标 world 会依次构建 toolchain / 内核与目标、全部安装包、镜像，
+          # CONFIG_IB=y 时其中 target 的 install 阶段会额外产出 ImageBuilder
+          make -j"$(nproc)" || make -j1 V=s
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            echo "===== ccache 命中率统计 ====="
+            CCACHE_DIR="$PWD/.ccache" ccache -s || true
+          fi
+
+      - name: 打包自包含 ImageBuilder（补入全部安装包并命名）
+        id: ib
+        run: |
+          set -e
+          mkdir -p release
+
+          ib=$(find zwrt/bin -type f -name '*-imagebuilder-*.tar.zst' -print -quit)
+          if [ -z "$ib" ]; then
+            echo "[FAIL] 未找到 ImageBuilder 产物，请确认 CONFIG_IB=y 已生效"
+            find zwrt/bin -maxdepth 3 -type d || true
+            exit 1
+          fi
+          echo "ImageBuilder 原始产物: $ib"
+
+          # ---- 内核版本（必须在删除 build_dir 之前取）----
+          # 首选：编译出的内核源码目录名，如 build_dir/target-*/linux-*/linux-7.3.9
+          kver=""
+          for d in zwrt/build_dir/target-*/linux-*/linux-[0-9]*; do
+            if [ -d "$d" ]; then kver="${d##*/linux-}"; break; fi
+          done
+          # 次选：由 KERNEL_PATCHVER + generic/kernel-<patchver> 里的 LINUX_VERSION 拼出
+          if [ -z "$kver" ]; then
+            patchver=$(grep -m1 -E '^KERNEL_PATCHVER' zwrt/target/linux/zte/Makefile 2>/dev/null | sed 's/^[^=]*=//' | tr -d '[:space:]' || true)
+            if [ -n "$patchver" ] && [ -f "zwrt/target/linux/generic/kernel-${patchver}" ]; then
+              minor=$(grep -m1 -E "^LINUX_VERSION-${patchver}" "zwrt/target/linux/generic/kernel-${patchver}" | sed 's/^[^=]*=//' | tr -d '[:space:]')
+              case "$minor" in
+                .*) kver="${patchver}${minor}" ;;
+                "") kver="$patchver" ;;
+                *)  kver="$minor" ;;
+              esac
+            else
+              kver="${patchver:-unknown}"
+            fi
+          fi
+          echo "内核版本: ${kver:-unknown}"
+
+          # ---- 删除编译中间目录腾出磁盘（保留 bin/、dl/、.ccache/）----
+          rm -rf zwrt/build_dir zwrt/staging_dir zwrt/tmp
+          df -h
+
+          # ---- 解压 ImageBuilder ----
+          ROOT=$PWD
+          work="$ROOT/ibwork"
+          rm -rf "$work"; mkdir -p "$work"
+          tar -I zstd -xf "$ib" -C "$work"
+          IBD=$(find "$work" -mindepth 1 -maxdepth 1 -type d -name '*imagebuilder*' | head -n 1)
+          if [ -z "$IBD" ]; then
+            echo "[FAIL] 解压后未找到 ImageBuilder 目录"
+            ls -la "$work"
+            exit 1
+          fi
+          echo "ImageBuilder 目录: $IBD"
+
+          # ---- 把本次编译出的全部安装包补进 packages/ ----
+          # 同时覆盖 bin/packages/<架构>/<feed>/（feed 软件包）与 bin/targets/<平台>/packages/（目标级软件包，
+          # 含 base-files / libc / kernel / kmod-* 等），确保 make image 时所需包全部可离线取到。
+          mkdir -p "$IBD/packages"
+          find zwrt/bin/packages zwrt/bin/targets -type f \( -name '*.apk' -o -name '*.ipk' \) \
+            -exec cp -f -t "$IBD/packages/" {} + 2>/dev/null || true
+          packed=$(find "$IBD/packages" -maxdepth 1 -type f \( -name '*.apk' -o -name '*.ipk' \) | wc -l)
+          echo "ImageBuilder 内置安装包数量: $packed"
+          if [ "$packed" -eq 0 ]; then
+            echo "[FAIL] 编译产物中没有任何安装包，无法生成自包含 ImageBuilder"
+            echo "       请确认 make 已构建 feed 软件包（zwrt/bin/packages 非空）后重试"
+            find zwrt/bin -maxdepth 3 -type d | head -n 40 || true
+            exit 1
+          fi
+
+          # ImageBuilder 运行 apk 时会读取 <IB>/repositories；自包含 ImageBuilder 本来不带该文件，
+          # 这里补一个空文件，软件包全部由 packages/ 提供（索引在打包固件时自动生成）。
+          [ -f "$IBD/repositories" ] || : > "$IBD/repositories"
+
+          # ---- 重新打包 ----
+          out="$ROOT/imagebuilder-selfcontained.tar.zst"
+          ( cd "$work" && tar -I "zstd -T0 -15" -cf "$out" "$(basename "$IBD")" )
+          echo "重新打包完成: $(du -h "$out" | cut -f1)"
+
+          # ---- 命名：在内核平台后缀前插入 <内核版本>-<编译日期时间> ----
+          STAMP=$(TZ='Asia/Shanghai' date +'%Y%m%d-%H%M')
+          base="$(basename "$IBD").tar.zst"
+          new=$(printf '%s' "$base" | sed -nE "s/^(.*)(\.Linux-[^.]+\.tar\.(zst|xz|gz))$/\1-${kver:-unknown}-${STAMP}\2/p")
+          if [ -z "$new" ]; then
+            new=$(printf '%s' "$base" | sed -nE "s/^(.*)\.tar\.(zst|xz|gz)$/\1-${kver:-unknown}-${STAMP}.tar.\2/p")
+          fi
+          if [ -z "$new" ]; then
+            new="${base}-${kver:-unknown}-${STAMP}"
+          fi
+          cp -f "$out" "release/${new}"
+
+          rm -rf "$work" "$out"
+
+          echo "kernel=${kver:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "stamp=${STAMP}" >> "$GITHUB_OUTPUT"
+          echo "name=${new}" >> "$GITHUB_OUTPUT"
+          echo "[OK] kernel=${kver:-unknown} build_time=${STAMP}(UTC+8) 包数=${packed}"
+          ls -lh release/
+
+      - name: Compute release tag
+        id: tag
+        env:
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+          AUTO_TAG: ${{ steps.zwrt.outputs.tag }}
+        run: |
+          if [ -n "$CUSTOM_TAG" ]; then
+            echo "tag=${CUSTOM_TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${AUTO_TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "ZWRT ImageBuilder ${{ steps.tag.outputs.tag }}"
+          body: |
+            - 上游源码: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - 目标平台: `zte/zx279133`
+            - 内核版本: `${{ steps.ib.outputs.kernel }}`
+            - 编译时间: `${{ steps.ib.outputs.stamp }}`（北京时间 UTC+8）
+            - 产物命名: `${{ steps.ib.outputs.name }}`
+            - Config: `${{ inputs.config_file }}`
+            - 机型包覆盖: 已把上游各机型 profile 声明的包补进配置（本次补充后被 defconfig 丢弃的包: `${{ steps.cfg.outputs.dropped }}`）
+            - 自包含: 已把本次编译的全部安装包补进自带 `packages/`，打包固件时无需联网取包
+            - 用法: 在「使用 ImageBuilder 打包设备固件」工作流中填入本 Release 标签、选择设备型号即可
+          files: release/*
+          overwrite_files: true
+          fail_on_unmatched_files: true
