@@ -1,0 +1,454 @@
+name: 2-ImageBuilder 打包设备固件 (ZWRT / ZTE ZX279133)
+
+# 复用「编译 ImageBuilder」工作流发布到 Release 的 ImageBuilder，快速为选定设备打包固件，
+# 并把固件发布到 Release。
+# - 启动时在 device 下拉框中直接选择设备型号（选 all 则一次打包全部机型）；
+# - 固件文件名带「设备型号 + 内核版本 + 编译日期时间」；
+# - 同一个 Release 里可能有多次编译留下的多个 ImageBuilder，本工作流自动选用「最新上传」的那一个
+#   （不要再按字典序取第一个：旧产物会让人一直卡在修复前的 ImageBuilder 上）；
+# - 打包前自检 ImageBuilder 的 packages/ 是否非空，并预检预装包是否齐全；
+# - 预装包清单与 ImageBuilder 实际自带的内容不一定一致：某些包（如 dae）会因为内核没开
+#   DEBUG_INFO_BTF 这类原因在源码编译阶段就被丢掉，ImageBuilder 里根本没有它们。
+#   这类「确实不存在」的包会先被列出，再按 pkg_missing 的取值处理：
+#     pkg_missing=skip（默认）→ 自动剔除这些包后继续打包，其余插件照常打进固件；
+#     pkg_missing=fail        → 直接失败，不产出任何固件。
+# 放置位置：仓库 .github/workflows/ 目录下。
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "要打包的设备型号"
+        required: true
+        type: choice
+        options:
+          - star_sg350h
+          - zte_f7005mv3
+          - zte_f7005tv3
+          - zte_f7015mv3
+          - zte_f7015tv3
+          - zte_g7615
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+          - cmdc_hx5-9salite
+          - skyworth_sk-d840n
+          - skyworth_sk-d849n-cu
+          - all
+        default: star_sg350h
+      pkg_missing:
+        description: "预装包在 ImageBuilder 中不存在时：skip=自动剔除并继续 / fail=直接失败"
+        required: true
+        type: choice
+        options:
+          - skip
+          - fail
+        default: skip
+      ib_release_tag:
+        description: "ImageBuilder 所在 Release 标签（留空 = 自动取最近含 ImageBuilder 的 Release）"
+        required: false
+        default: ""
+      ib_asset:
+        description: "指定 ImageBuilder 资产文件名（留空 = 自动取该 Release 里最新上传的那个）"
+        required: false
+        default: ""
+      config_file:
+        description: "用于提取预装插件包列表的配置文件（应与编译 ImageBuilder 时保持一致）"
+        required: false
+        default: "configs/my.config"
+      extra_packages:
+        description: "额外追加的包（空格分隔，可留空）"
+        required: false
+        default: ""
+      files_dir:
+        description: "额外写入固件的文件目录（相对本仓库，可留空）"
+        required: false
+        default: ""
+      release_tag:
+        description: "发布用的 Release 标签（留空自动生成 fw-<机型>-<日期时间>）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  package-firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      # ImageBuilder 支持的机型（取自上游客 target/linux/zte 的设备 profile）
+      ZWRT_DEVICES: "star_sg350h zte_f7005mv3 zte_f7005tv3 zte_f7015mv3 zte_f7015tv3 zte_g7615 zte_zxslc-sr1010 zte_zxslc-sr1010-max cmdc_hx5-9salite skyworth_sk-d840n skyworth_sk-d849n-cu"
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install dependencies
+        run: |
+          # 运行器镜像里预置的 Microsoft 源偶发返回 403，会导致 apt 整体失败，先剔除再更新
+          sudo bash -c "grep -rlsF 'packages.microsoft.com' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null | xargs -r rm -f" || true
+          sudo apt-get update -y || {
+            echo "[WARN] apt-get update 首次失败，清理索引后重试一次"
+            sudo rm -rf /var/lib/apt/lists/*
+            sudo apt-get update -y
+          }
+          sudo apt-get install -y \
+            build-essential bzip2 file gawk gettext git libncurses-dev \
+            python3 python3-pyelftools rsync unzip wget zlib1g-dev zstd
+
+      - name: Download ImageBuilder from Release
+        id: ib
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUSTOM_TAG: ${{ inputs.ib_release_tag }}
+          ASSET_INPUT: ${{ inputs.ib_asset }}
+        run: |
+          set -e
+          if [ -n "$CUSTOM_TAG" ]; then
+            TAG="$CUSTOM_TAG"
+          else
+            # 取最近一个含 ImageBuilder 资产的 Release
+            TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                  --jq '[.[] | select((.assets|map(.name)|join(" "))|test("imagebuilder"))][0].tag_name')
+          fi
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "[FAIL] 未找到任何包含 ImageBuilder 的 Release，请先运行「编译 ImageBuilder」工作流，或手动指定 ib_release_tag"
+            exit 1
+          fi
+          echo "ImageBuilder 发布标签: $TAG"
+
+          echo "===== 该 Release 中的 ImageBuilder 资产 ====="
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | select(.name | contains("imagebuilder")) | "\(.createdAt)  \(.name)"'
+
+          if [ -n "$ASSET_INPUT" ]; then
+            ibname="$ASSET_INPUT"
+          else
+            # 自动取「最新上传」的那一个。
+            # 同一个 Release 下多次编译会累积多个 ImageBuilder，旧的（修复前的）产物也在里面，
+            # 若按文件名/字典序取第一个，就会一直用回旧产物，表现为「重跑还是同样的错」。
+            ibname=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '[.assets[] | select((.name | contains("imagebuilder")) and (.name | endswith(".tar.zst")))] | sort_by(.createdAt) | last | .name')
+          fi
+          if [ -z "$ibname" ] || [ "$ibname" = "null" ]; then
+            echo "[FAIL] 该 Release 中没有可用的 ImageBuilder 压缩包"
+            exit 1
+          fi
+          echo "选用的 ImageBuilder 资产: $ibname"
+
+          mkdir -p ib_download
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ibname" --dir ib_download --clobber
+          ls -lh ib_download/
+
+          ibfile="ib_download/$ibname"
+          if [ ! -f "$ibfile" ]; then
+            echo "[FAIL] ImageBuilder 下载失败: $ibname"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "asset=${ibname}" >> "$GITHUB_OUTPUT"
+          echo "file=${ibfile}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract ImageBuilder & read kernel version
+        id: extract
+        env:
+          IBFILE: ${{ steps.ib.outputs.file }}
+        run: |
+          set -e
+          mkdir -p ibroot
+          tar -I zstd -xf "$IBFILE" -C ibroot
+
+          ibr=""
+          for p in ibroot/*imagebuilder*; do if [ -d "$p" ]; then ibr="$p"; break; fi; done
+          if [ -z "$ibr" ]; then
+            echo "[FAIL] 解压后未找到 ImageBuilder 目录"
+            ls -la ibroot
+            exit 1
+          fi
+          echo "ImageBuilder 目录: $ibr"
+          du -sh "$ibr" || true
+          cnt=$(find "$ibr/packages" -maxdepth 1 -type f \( -name '*.apk' -o -name '*.ipk' \) 2>/dev/null | wc -l)
+          echo "解压后 packages/ 内安装包数量: $cnt"
+
+          # 内核版本：优先读 ImageBuilder 自带的 include/version.mk
+          kver=$(awk -F':=' '/^KERNEL_VERSION:=/{print $2; exit}' "$ibr/include/version.mk" 2>/dev/null | tr -d '[:space:]' || true)
+          # 次选：从发布资产文件名解析（文件名形如 ...-<内核版本>-<日期时间>.tar.zst）
+          # 只取编译器要求的短号（7.3.9），去掉 ~<hash>-r<N> 这类本地版本后缀
+          if [ -z "$kver" ]; then
+            kver=$(printf '%s' "$(basename "$IBFILE")" | sed -nE 's/.*-([0-9]+\.[0-9]+(\.[0-9]+)*)-[0-9]{8}-[0-9]{4}(\.Linux-[^.]+)?\.tar\.(zst|xz|gz)$/\1/p')
+          fi
+          [ -n "$kver" ] || kver="unknown"
+          kver_short=$(printf '%s' "$kver" | sed -E 's/[~-].*$//')
+          [ -n "$kver_short" ] || kver_short="$kver"
+
+          echo "dir=$ibr" >> "$GITHUB_OUTPUT"
+          echo "kernel=$kver" >> "$GITHUB_OUTPUT"
+          echo "kernel_short=$kver_short" >> "$GITHUB_OUTPUT"
+          echo "[OK] ImageBuilder 内核版本: $kver（文件名中使用的短号: $kver_short）"
+
+      - name: 自检 ImageBuilder（安装包数量 + 预装包清单）
+        id: selfcheck
+        env:
+          IBDIR: ${{ steps.extract.outputs.dir }}
+          CONFIG_FILE: ${{ inputs.config_file }}
+          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          PKG_MISSING: ${{ inputs.pkg_missing }}
+        run: |
+          set -e
+          # ImageBuilder 运行 apk 时会读取 <IB>/repositories；自包含 ImageBuilder 不带该文件，
+          # 补一个空文件即可（软件包与索引全部由自带的 packages/ 提供）。
+          if [ ! -f "$IBDIR/repositories" ]; then
+            : > "$IBDIR/repositories"
+            echo "已补空 repositories（消除 apk 的 failed to read repositories 报错）"
+          fi
+
+          cnt=$(find "$IBDIR/packages" -maxdepth 1 -type f \( -name '*.apk' -o -name '*.ipk' \) 2>/dev/null | wc -l)
+          echo "ImageBuilder 自带安装包数量: $cnt"
+          if [ "$cnt" -eq 0 ]; then
+            echo "[FAIL] 该 ImageBuilder 的 packages/ 是空的，无法离线打包固件"
+            echo "       处理：重新运行「编译 ImageBuilder (ZWRT / ZTE ZX279133)」工作流后重试"
+            exit 1
+          fi
+          echo "[OK] ImageBuilder 自带安装包 $cnt 个，可离线打包固件"
+
+          # 预装包清单：config_file 里的 CONFIG_PACKAGE_xxx=y -> xxx，再并上 extra_packages
+          pkgs=$(grep -hE '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]+=y' "$CONFIG_FILE" 2>/dev/null | sed -E 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u | tr '\n' ' ' || true)
+          pkgs=$(printf '%s %s' "$pkgs" "$EXTRA_PACKAGES" | xargs -r)
+          echo "预装包清单（共 $(printf '%s\n' $pkgs | grep -c .) 个）: ${pkgs:-<ImageBuilder 默认包集>}"
+
+          # 预检：按 packages/ 里的文件名，先找出「ImageBuilder 似乎没有」的包。
+          # 这一步只是提前把缺包摆出来（最终仍以 make image 的报错为准），
+          # 目的是不用跑到打包阶段才发现缺包。
+          missing=""
+          for p in $pkgs; do
+            hit=$(find "$IBDIR/packages" -maxdepth 1 -type f \
+                  \( -name "${p}.apk" -o -name "${p}-*.apk" -o -name "${p}.ipk" -o -name "${p}_*.ipk" \) \
+                  2>/dev/null | head -n1 || true)
+            if [ -z "$hit" ]; then missing="$missing $p"; fi
+          done
+          missing=$(printf '%s' "$missing" | xargs -r)
+
+          if [ -n "$missing" ]; then
+            echo "[WARN] 以下预装包在 ImageBuilder 的 packages/ 里没有对应安装包: $missing"
+            if [ "$PKG_MISSING" = "fail" ]; then
+              echo "[FAIL] pkg_missing=fail：这些包需要先真正编译出来（重新编译 ImageBuilder）后再打包"
+              exit 1
+            fi
+            echo "       pkg_missing=skip：先把它们从本次请求里剔除，其余插件照常打包"
+            kept=""
+            for p in $pkgs; do
+              skip=0
+              for m in $missing; do
+                if [ "$p" = "$m" ]; then skip=1; fi
+              done
+              if [ "$skip" -eq 0 ]; then kept="$kept $p"; fi
+            done
+            pkgs=$(printf '%s' "$kept" | xargs -r)
+            echo "       剔除后本次实际请求的预装包: ${pkgs:-<仅 ImageBuilder 默认包集>}"
+          else
+            echo "[OK] 预检通过：预装包在 ImageBuilder 中都能找到"
+          fi
+
+          echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
+
+      - name: Package firmware
+        id: pkg
+        env:
+          IBDIR: ${{ steps.extract.outputs.dir }}
+          IB_KERNEL: ${{ steps.extract.outputs.kernel_short }}
+          DEVICE_INPUT: ${{ inputs.device }}
+          PKGS_BASE: ${{ steps.selfcheck.outputs.pkgs }}
+          PKG_MISSING: ${{ inputs.pkg_missing }}
+          FILES_INPUT: ${{ inputs.files_dir }}
+        run: |
+          set -e
+
+          # 选择机型（all = 全部机型逐个打包）
+          if [ "$DEVICE_INPUT" = "all" ]; then
+            DEV_LIST="$ZWRT_DEVICES"
+          else
+            DEV_LIST="$DEVICE_INPUT"
+          fi
+
+          STAMP=$(TZ='Asia/Shanghai' date +'%Y%m%d-%H%M')
+          mkdir -p "$GITHUB_WORKSPACE/release" "$GITHUB_WORKSPACE/buildlogs"
+
+          cd "$IBDIR"
+
+          echo "===== ImageBuilder 可用机型 ====="
+          make info > "$GITHUB_WORKSPACE/buildlogs/ib_info.log" 2>&1 || true
+          head -n 80 "$GITHUB_WORKSPACE/buildlogs/ib_info.log" || true
+
+          dropped_all=""
+
+          for d in $DEV_LIST; do
+            echo ""
+            echo "===== 打包设备 ${d} ====="
+            out="$GITHUB_WORKSPACE/fw-out-${d}"
+            pkg_list="$PKGS_BASE"
+            dropped=""
+            attempt=0
+
+            # 逐次剔除 ImageBuilder 中确实不存在的包，直到 make image 成功
+            while :; do
+              attempt=$((attempt + 1))
+              if [ "$attempt" -gt 30 ]; then
+                echo "[FAIL] 设备 ${d}: 连续尝试 30 次仍未成功，请查看 artifact build-logs 里的 ${d}.log"
+                exit 1
+              fi
+
+              rm -rf "$out"; mkdir -p "$out"
+
+              # 组装 make 参数（PACKAGES 含空格，必须整体作为单个参数传入）
+              set -- image "PROFILE=$d"
+              if [ -n "$pkg_list" ]; then
+                set -- "$@" "PACKAGES=$pkg_list"
+              fi
+              if [ -n "$FILES_INPUT" ]; then
+                abs_files=$(cd "$GITHUB_WORKSPACE" && pwd)/"$FILES_INPUT"
+                set -- "$@" "FILES=$abs_files"
+              fi
+              set -- "$@" "BIN_DIR=$out"
+
+              log="$GITHUB_WORKSPACE/buildlogs/${d}.log"
+              set +e
+              make "$@" 2>&1 | tee "$log"
+              rc=${PIPESTATUS[0]}
+              set -e
+
+              if [ "$rc" -eq 0 ] && [ -n "$(ls -A "$out" 2>/dev/null)" ]; then
+                break
+              fi
+
+              # 从 make 日志里提炼 ImageBuilder 中不存在的包名
+              # （apk 的 unable to select packages 报错块，行形如「  dae (no such package):」）
+              miss=$(grep -aF ' (no such package)' "$log" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)
+              if [ -z "$miss" ]; then
+                # 也可能是某个请求包依赖的包缺失，改用错误块里的 required by 反向定位请求者
+                miss=$(grep -aF 'required by: world[' "$log" 2>/dev/null | sed -nE 's/.*required by: world\[([^]]+)\].*/\1/p' | sort -u | tr '\n' ' ' || true)
+              fi
+              if [ -z "$miss" ]; then
+                echo "[FAIL] 设备 ${d} 打包失败，且不是缺包导致；日志末尾："
+                tail -n 50 "$log" || true
+                exit 1
+              fi
+
+              if [ "$PKG_MISSING" != "skip" ]; then
+                echo "[FAIL] 设备 ${d}: 以下预装包在 ImageBuilder 中不存在：$(printf '%s' "$miss" | xargs -r)"
+                echo "       处理：把它们从 config_file / extra_packages 里移除，"
+                echo "             或在源码侧让它们真正编译出来（重新编译 ImageBuilder）后再打包"
+                exit 1
+              fi
+
+              echo "[WARN] 设备 ${d}: 以下预装包在 ImageBuilder 中不存在，已跳过：$miss"
+
+              before="$dropped"
+              newlist=""
+              for p in $pkg_list; do
+                keep=1
+                for m in $miss; do
+                  if [ "$p" = "$m" ]; then keep=0; fi
+                done
+                if [ "$keep" -eq 1 ]; then newlist="$newlist $p"; fi
+              done
+              pkg_list=$(printf '%s' "$newlist" | xargs -r)
+              for m in $miss; do dropped="$dropped $m"; done
+
+              if [ "$dropped" = "$before" ]; then
+                echo "[FAIL] 设备 ${d}: 剔除这些包后仍无法解析（可能被其他请求包强依赖）；日志末尾："
+                tail -n 50 "$log" || true
+                exit 1
+              fi
+
+              echo "---- 重试（剩余预装包: ${pkg_list:-<仅 ImageBuilder 默认包集>}）----"
+            done
+
+            for f in "$out"/*; do
+              [ -f "$f" ] || continue
+              base=$(basename "$f")
+              # 目标级的公共元数据不随设备发布（改名后会与固件不一致）
+              case "$base" in
+                profiles.json|sha256sums|Packages|Packages.gz|packages.adb) continue ;;
+              esac
+              # 只保留类型后缀：zwrt-zte-zx279133-<设备>-squashfs-sysupgrade.bin -> squashfs-sysupgrade.bin
+              # 先去掉「发行版-平台-子平台」前缀（如 zwrt-zte-zx279133-），
+              # 若剩下的仍以本机型名开头（机型名与镜像内设备名一致）再去掉一段，避免名称里重复出现机型；
+              # 一个 profile 覆盖多个设备时会保留设备名，防止不同设备产物重名互相覆盖。
+              suffix=$(printf '%s' "$base" | sed -E 's/^[A-Za-z0-9]+-[A-Za-z0-9]+-[A-Za-z0-9]+-//')
+              case "$suffix" in
+                "$d"-*|"$d"_*|"$d".*) suffix="${suffix#"$d"}"; suffix="${suffix#[._-]}" ;;
+              esac
+              [ -n "$suffix" ] || suffix="$base"
+              # 统一命名：zwrt-<设备型号>-<内核版本>-<编译日期时间>-<类型>
+              new="zwrt-${d}-${IB_KERNEL}-${STAMP}-${suffix}"
+              cp -f "$f" "$GITHUB_WORKSPACE/release/${new}"
+            done
+
+            echo "[OK] ${d}: kernel=${IB_KERNEL} build_time=${STAMP}(UTC+8)"
+            if [ -n "$dropped" ]; then
+              skipped=$(printf '%s' "$dropped" | xargs -r)
+              echo "[WARN] ${d} 最终跳过的预装包: $skipped"
+              dropped_all=$(printf '%s %s' "$dropped_all" "$skipped" | xargs -r)
+            fi
+          done
+
+          cd "$GITHUB_WORKSPACE"
+          echo ""
+          echo "===== 固件产物 ====="
+          ls -lh release/
+          if [ -z "$(ls -A release 2>/dev/null)" ]; then
+            echo "[FAIL] 未收集到任何固件产物"
+            exit 1
+          fi
+          (cd release && sha256sum * > sha256sums.txt)
+          echo "===== release/sha256sums.txt ====="
+          cat release/sha256sums.txt
+
+          echo "stamp=${STAMP}" >> "$GITHUB_OUTPUT"
+          echo "dropped=${dropped_all}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ inputs.device }}
+          path: buildlogs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Compute release tag
+        id: tag
+        env:
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+          DEVICE_INPUT: ${{ inputs.device }}
+          STAMP: ${{ steps.pkg.outputs.stamp }}
+        run: |
+          if [ -n "$CUSTOM_TAG" ]; then
+            echo "tag=${CUSTOM_TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=fw-${DEVICE_INPUT}-${STAMP}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "ZWRT 固件（ImageBuilder）${{ inputs.device }} ${{ steps.pkg.outputs.stamp }}"
+          body: |
+            - 打包方式: 使用 ImageBuilder 打包（非源码编译）
+            - ImageBuilder 来源: `${{ steps.ib.outputs.tag }}`
+            - 使用的 ImageBuilder 资产: `${{ steps.ib.outputs.asset }}`
+            - ImageBuilder 内核版本: `${{ steps.extract.outputs.kernel }}`
+            - 设备型号: `${{ inputs.device }}`
+            - 打包时间: `${{ steps.pkg.outputs.stamp }}`（北京时间 UTC+8）
+            - 预装插件: 取自 `${{ inputs.config_file }}` 的 `CONFIG_PACKAGE_*=y` 列表
+            - 本次跳过（ImageBuilder 中不存在）的预装包: `${{ steps.pkg.outputs.dropped }}`
+            - 命名规则: `zwrt-<设备型号>-<内核版本>-<编译日期时间>-<类型>`
+          files: release/*
+          overwrite_files: true
+          fail_on_unmatched_files: true
